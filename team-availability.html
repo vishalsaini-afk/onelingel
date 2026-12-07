@@ -3336,7 +3336,8 @@ async function uploadForBooked(name,team,tm,q){
 function previewInvoice(w){
   return new Promise(res=>{
     setBox('');
-    const svcs=Object.keys(WO_RATES); if(w.service && !svcs.includes(w.service)) svcs.unshift(w.service);
+    const CUST='✎ Custom rate / work…';
+    const svcs=Object.keys(WO_RATES); if(w.service && !svcs.includes(w.service)) svcs.unshift(w.service); svcs.push(CUST);
     const sq=+w.sqft||0, nPos=(w.items||[]).length;
     const row=(l,v)=>'<div style="display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-bottom:1px solid #2a2f3a"><span style="color:var(--muted)">'+l+'</span><b style="text-align:right">'+v+'</b></div>';
     document.getElementById('mTtl').textContent='Check invoice · #'+w.offer;
@@ -3349,21 +3350,25 @@ function previewInvoice(w){
       +row('Positions',String(nPos))
       +row('Total sq.ft',sq.toFixed(2))
       +'<div class="fd" style="margin-top:10px"><label>Work type</label><select id="pvSvc" class="msel" style="width:100%">'+svcs.map(x=>'<option'+(x===w.service?' selected':'')+'>'+esc(x)+'</option>').join('')+'</select></div>'
+      +'<div class="fd" id="pvDescW" hidden><label>Work description on invoice</label><input id="pvDesc" autocomplete="off" placeholder="e.g. UPVC installation — special rate"></div>'
       +'<div class="fd"><label>Rate (₹ per sq.ft)</label><input id="pvRate" type="number" inputmode="decimal" step="0.5" min="0" value="'+(+w.rate||0)+'"></div>'
       +'<div class="fd"><label>Bill to</label><select id="pvBill" class="msel" style="width:100%">'+Object.keys(WO_CO).map(k=>'<option value="'+k+'"'+(k===(w.billTo||'lingel')?' selected':'')+'>'+esc(WO_CO[k].n)+'</option>').join('')+'</select></div>'
       +'<div style="margin-top:12px;padding:12px;border-radius:8px;background:#222732;display:flex;justify-content:space-between;align-items:center"><span>Invoice amount</span><b id="pvAmt" style="font-size:20px;color:var(--hivis)"></b></div>'
       +(sq>0?'':'<div class="qinfo err" style="margin-top:8px">⚠ 0 sq.ft read from the quotation — check before confirming.</div>');
     const rate=document.getElementById('pvRate'), svc=document.getElementById('pvSvc'), bill=document.getElementById('pvBill');
     const amt=()=>{ document.getElementById('pvAmt').textContent=inr(Math.round(sq*(+rate.value||0)*100)/100); };
-    svc.onchange=()=>{ if(WO_RATES[svc.value]!=null) rate.value=WO_RATES[svc.value]; amt(); };
+    const descW=document.getElementById('pvDescW'), desc=document.getElementById('pvDesc');
+    svc.onchange=()=>{ const c=svc.value===CUST; descW.hidden=!c;
+      if(c){ desc.value=w.service||''; rate.value=''; rate.focus(); } else if(WO_RATES[svc.value]!=null) rate.value=WO_RATES[svc.value]; amt(); };
     rate.oninput=amt; amt();
     let done=false; const finish=ok=>{ if(done) return; done=true; obs.disconnect(); res(ok); };
     const obs=new MutationObserver(()=>{ if(modal.hidden) finish(false); }); obs.observe(modal,{attributes:true,attributeFilter:['hidden']});   // ✕ / Esc = cancel
     showMErr(''); const go=document.getElementById('mGo'); go.textContent='✓ Confirm & make invoice'; go.className='mbtn go'; modal.hidden=false;
     goHandler=()=>{ const r=+rate.value;
       if(!(r>0)){ showMErr('Enter the rate'); return; }
-      if(r!==+w.rate || svc.value!==w.service || bill.value!==w.billTo){ w._logged=false; }   // changed → the sheet row is updated
-      w.rate=r; w.service=svc.value; w.billTo=bill.value;
+      const sv=svc.value===CUST?(desc.value.trim()||'Custom work'):svc.value;
+      if(r!==+w.rate || sv!==w.service || bill.value!==w.billTo){ w._logged=false; }   // changed → the sheet row is updated
+      w.rate=r; w.service=sv; w.billTo=bill.value;
       finish(true); closeModal(); };
   });
 }
