@@ -360,8 +360,8 @@ function finalHTML(i){
   const pay = [['Account Holder',con['Account Holder']],['Bank',con['Bank']],['A/C No.',con['A/C No']],['IFSC',con['IFSC']],['PAN',con['PAN']],['Aadhaar',con['Aadhaar Last 4']],['GSTIN',con['GSTIN']]].filter(r=>r[1]);
   return `<div style="font-family:Arial,Helvetica,sans-serif;color:#1a1a1a;width:100%;padding:40px 45px;background:#fff">
     <div style="text-align:center;margin-bottom:26px">
-      <div style="font-size:28px;font-weight:900;text-transform:uppercase;letter-spacing:2px">${esc(i.contractor)}</div>
-      <div style="font-size:13px;color:#666;margin-top:4px;text-transform:uppercase;letter-spacing:1px">UPVC &amp; Aluminium Window &amp; Door Installation</div>
+      <div style="font-size:28px;font-weight:900;text-transform:uppercase;letter-spacing:2px">${esc(String(con['Account Holder']||'').trim()||i.contractor)}</div>
+      <div style="font-size:13px;color:#666;margin-top:4px;text-transform:uppercase;letter-spacing:1px">UPVC &amp; Aluminium Window &amp; Door Installation</div>${String(con['Account Holder']||'').trim()&&String(con['Account Holder']).trim().toLowerCase()!==String(i.contractor).toLowerCase()?'<div style="font-size:11px;color:#888;margin-top:3px">Team: '+esc(i.contractor)+'</div>':''}
       <div style="font-size:12px;color:#888;margin-top:6px">${esc(con.addr||'')} ${con.phone?'· '+esc(con.phone):''}</div>
     </div>
     <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:22px;padding-bottom:16px;border-bottom:2px solid #1a1a1a">

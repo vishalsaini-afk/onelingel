@@ -3129,6 +3129,9 @@ function wireQuoteField(){
 
 /* ---- contractor payment / KYC from the Contractors sheet (Aadhaar arrives masked) ---- */
 const KYC_KEY='lingel-kyc-7Q2';     // must match KYC_KEY in the Invoice Apps Script
+/* invoice is raised in the account holder's name (e.g. Shahnawaz team bills as SHADAMA); team name shown small */
+function billName(team,holder){ return String(holder||'').trim()||team; }
+function teamLine(team,holder){ const h=String(holder||'').trim(); return h&&h.toLowerCase()!==String(team||'').toLowerCase()?'<div style="font-size:11px;color:#888;margin-top:3px">Team: '+esc(team)+'</div>':''; }
 async function fetchKyc(code,name){
   const ck='lingel_kyc_'+(code||name);
   try{
@@ -3154,8 +3157,8 @@ function workOrderHTML(w){
   const posRows=(w.items||[]).map((q,i)=>`<tr><td style="${td}">${i+1}</td><td style="${td}">${esc(q.ref)}</td><td style="${td};text-align:center">${Math.round(q.w)} × ${Math.round(q.h)}</td><td style="${td};text-align:right">${q.sqft.toFixed(2)}</td></tr>`).join('');
   return `<div style="font-family:Arial,Helvetica,sans-serif;color:#1a1a1a;width:100%;padding:40px 45px;background:#fff">
     <div style="text-align:center;margin-bottom:30px">
-      <div style="font-size:28px;font-weight:900;text-transform:uppercase;letter-spacing:2px">${esc(w.contractor)}</div>
-      <div style="font-size:13px;color:#666;margin-top:4px;text-transform:uppercase;letter-spacing:1px">UPVC & Aluminium Window & Door Installation</div>
+      <div style="font-size:28px;font-weight:900;text-transform:uppercase;letter-spacing:2px">${esc(billName(w.contractor,(w.kyc||{}).holder))}</div>
+      <div style="font-size:13px;color:#666;margin-top:4px;text-transform:uppercase;letter-spacing:1px">UPVC & Aluminium Window & Door Installation</div>${teamLine(w.contractor,(w.kyc||{}).holder)}
       <div style="font-size:12px;color:#888;margin-top:6px">${esc(w.addr||'')} ${w.phone?'· '+esc(w.phone):''}</div>
     </div>
     <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:24px;padding-bottom:16px;border-bottom:2px solid #1a1a1a">
