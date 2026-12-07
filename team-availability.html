@@ -1879,6 +1879,14 @@ function unGroupOrder(g){   // one combined "order" for assigning / closing the 
   return { offer: subs.length ? g.base+'/'+[...new Set(subs)].join('/') : f.offer, client:f.client, location:f.location, sales:f.sales,
     dept:[...new Set(use.map(o=>o.dept).filter(Boolean))].join(' + '), dispatchDate:dates[0]||'', pending:pend, members:use.map(o=>o.offer) };
 }
+function grpInvInfo(g){   // all assigned orders of the group done by ONE contractor team → one invoice for them all
+  const asg=g.items.filter(o=>o.assigned&&!o.closed&&!/· planned|never booked/i.test(o.contractor||'')); if(!asg.length) return null;
+  const ps=asg.map(o=>asgParse(o.contractor)); if(ps.some(x=>!x)) return null;
+  const k=ps[0].name+'|'+ps[0].team; if(ps.some(x=>x.name+'|'+x.team!==k)) return null;
+  const subs=[...new Set(asg.map(o=>offerKeys(o.offer).map(x=>x.split('/')[1]).filter(Boolean)).flat())];
+  return {name:ps[0].name, team:ps[0].team, n:asg.length, offer: subs.length? g.base+'/'+subs.join('/') : asg[0].offer}; }
+function grpInvBtn(g){ const v=grpInvInfo(g); if(!v) return '';
+  return '<button type="button" class="unall" data-ginv="'+esc(g.base)+'">📄 Invoice for '+(v.n>1?'all '+v.n+' orders':'#'+esc(v.offer))+' — '+esc(v.name)+' T'+esc(v.team)+'</button>'; }
 const unExpanded=new Set();   // big multi-order groups start folded — tap to open
 function unGroupCard(g){
   const open=g.items.filter(o=>!o.assigned&&!o.closed), f=g.items[0];
@@ -1905,7 +1913,7 @@ function unGroupCard(g){
     +summ
     +'<button type="button" class="ungexp" data-tog="'+esc(g.base)+'">'+(exp?'▴ Hide orders':'▾ Show all '+g.items.length+' orders'+(allPend.length?' & items':''))+'</button>'
     +(exp?'<div class="ungrows">'+rowsH+'</div>'+pendingBox(allPend):'')
-    +(open.length?'<button type="button" class="unall" data-grp="'+esc(g.base)+'">Assign all '+open.length+' together →</button>':'')+'</div>';
+    +(open.length?'<button type="button" class="unall" data-grp="'+esc(g.base)+'">Assign all '+open.length+' together →</button>':grpInvBtn(g))+'</div>';
 }
 async function loadDispatch(refresh, silent){
   if(!DISPATCH_API || unLoading) return;
@@ -1937,10 +1945,12 @@ function openAssign(o){
   document.getElementById('mBody').innerHTML=pendingBox(o.pending)
     +'<div class="unmeta" style="margin:6px 0 4px">🧑‍💼 '+esc(o.sales||'—')+' · 🚚 Dispatched '+esc(o.dispatchDate?prettyDate(o.dispatchDate):'—')+' · '+esc(o.dept||'')+'</div>'
     +'<div class="mdt" style="margin-top:10px">'+(reMode?'⇄ Reassign to another team':'Pick a contractor team')+'</div><div class="asgl">'+(teamsHTML||'<div class="msg">No contractors loaded — open the Board once.</div>')+'</div>'
+    +invBtnHTML(o)
     +(o.assigned&&o.contractor?'<button type="button" class="closebtn cancelbk" id="unCancelBk">✕ Cancel '+esc(String(o.contractor).replace(/\s*·.*$/,''))+(/· planned/i.test(o.contractor)?' plan':' booking')+' — wrong team</button>':'')
     +'<button type="button" class="closebtn" id="unCloseBtn">✓ Close site — no contractor needed</button>';
   showMErr(''); const go=document.getElementById('mGo'); go.textContent='Close'; go.className='mbtn'; modal.hidden=false; goHandler=closeModal;
   const cb=document.getElementById('unCancelBk'); if(cb) cb.onclick=()=>cancelWrongBooking(o);
+  const ib=document.getElementById('unInvBtn'); if(ib) ib.onclick=()=>{ const a=asgParse(o.contractor); if(!a) return; closeModal(); reprintWorkOrder(a.name,a.team,o.offer); };
   document.getElementById('unCloseBtn').onclick=()=>openCloseSite(o);
   document.querySelectorAll('#mBody .asgt button[data-n]').forEach(btn=>btn.onclick=()=>{
     const name=btn.getAttribute('data-n'), team=btn.getAttribute('data-t');
@@ -2016,6 +2026,13 @@ function openCloseSite(o){
   goHandler=()=>{ const r=segVal('segClose')||'Closed', n=(document.getElementById('mCloseNote').value||'').trim(); closeModal();
     (o.members||[o.offer]).forEach(off=>setSiteClosed({offer:off},true,r+(n?' — '+n:''))); };
 }
+/* "Shahnawaz (T1)" → {name,team}; only for contractors on the Board list */
+function asgParse(c){ const s=String(c||'').replace(/\s*·.*$/,'').trim(); const m=s.match(/^(.*?)\s*\(T(\d+)\)\s*$/);
+  const name=(m?m[1]:s).trim(), team=m?m[2]:'1'; const r=rows.find(x=>x.name.toLowerCase()===name.toLowerCase());
+  return r?{name:r.name,team}:null; }
+function invBtnHTML(o){ if(!o.assigned||o.closed||/· planned|never booked/i.test(o.contractor||'')) return '';
+  const a=asgParse(o.contractor); if(!a) return '';
+  return '<button type="button" class="closebtn" id="unInvBtn" style="border-color:var(--hivis);color:var(--hivis)">📄 Make invoice — '+esc(a.name)+' Team '+esc(a.team)+'</button>'; }
 /* closed site → make the contractor's invoice (or reopen). Invoice uses the saved quotation, same as 📄 Invoice on a booked team. */
 function openClosedSite(o){
   setBox('');
@@ -2070,6 +2087,8 @@ async function setSiteClosed(o,close,reason){
     if(e.target.closest('.pmore summary')) return;
     const mn=e.target.closest('[data-man]'); if(mn){ e.stopPropagation(); openManual(mn.getAttribute('data-man')); return; }
     const tg=e.target.closest('[data-tog]'); if(tg){ const b=tg.getAttribute('data-tog'); if(unExpanded.has(b)) unExpanded.delete(b); else unExpanded.add(b); renderUn(); return; }
+    const gi=e.target.closest('[data-ginv]'); if(gi){ const base=gi.getAttribute('data-ginv'); const items=unView().filter(o=>unBase(o.offer)===base);
+      const v=grpInvInfo({base:base,items:items}); if(v && confirm('Make invoice '+v.name+' Team '+v.team+' for #'+v.offer+'?')) reprintWorkOrder(v.name,v.team,v.offer); return; }
     const all=e.target.closest('.unall'); if(all){ const base=all.getAttribute('data-grp'); const items=unView().filter(o=>unBase(o.offer)===base && unVisible(o)); openAssign(unGroupOrder({base:base,items:items})); return; }
     const c=e.target.closest('.ungrow')||e.target.closest('.uncard:not(.ungrp)'); if(!c) return; const o=unView()[+c.getAttribute('data-ui')]; if(!o) return;   // assigned cards open too — to cancel a wrong team
     if(o.closed){ openClosedSite(o); return; }
@@ -3313,7 +3332,16 @@ async function reprintWorkOrder(name,team,offer){
   if(!w){
     try{
       setDot('dot','syncTxt','busy','Loading quotation #'+offer+'…');
-      const res=await LD.load(offer,'production'); const q=await parseQuotationTA(res.file); const ci=contractorInfo(name);
+      let res, q;
+      try{ res=await LD.load(offer,'production'); q=await parseQuotationTA(res.file); }
+      catch(e1){   // split order saved per part ("83381/3", "83381/5") → read each part and add them up
+        if(LD.parts(offer).parts.length<2) throw e1;
+        const M=await LD.loadMany(offer,'production'); if(!M.docs.length) throw e1;
+        const qs=[]; for(const d of M.docs) qs.push(await parseQuotationTA(d.file));
+        res=M.docs[0]; q=Object.assign({},qs[0],{items:qs.flatMap(x=>x.items||[]),total:qs.reduce((a,x)=>a+(+x.total||0),0)});
+        if(M.missing.length) alert('No saved quotation for part(s) /'+M.missing.join(', /')+' of #'+offer+'.\n\nThe invoice covers only the parts found.');
+      }
+      const ci=contractorInfo(name);
       w={woNo:'',offer,customer:res.meta.customer||q.client,city:q.city||taCity(res.meta.site)||'',salesperson:q.sales||taSales(res.meta.salesperson)||'',
         contractor:name,team,phone:ci.phone,addr:ci.addr,code:ci.code,by:SUP,date:new Date().toLocaleDateString('en-IN',{day:'2-digit',month:'short',year:'numeric'}),
         service:q.service,rate:WO_RATES[q.service],billTo:q.party==='person'?'fensterbau':'lingel',items:q.items,sqft:q.total};
