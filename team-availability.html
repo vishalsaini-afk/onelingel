@@ -2042,9 +2042,9 @@ function openClosedSite(o){
   document.getElementById('mSub').textContent=(o.client||'')+(o.closedNote?' · '+o.closedNote:'');
   document.getElementById('mBody').innerHTML=
      '<div class="mdt" style="margin-top:4px">📄 Contractor invoice for this site</div>'
-    +'<div class="fd"><label>Contractor who did the work</label><select id="mInvC"><option value="">— Select contractor —</option>'
+    +'<div class="fd"><label>Contractor who did the work</label><select id="mInvC" class="msel" style="width:100%"><option value="">— Select contractor —</option>'
     +names.map(n=>'<option'+(n.toLowerCase()===guess.toLowerCase()?' selected':'')+'>'+esc(n)+'</option>').join('')+'</select></div>'
-    +'<div class="fd"><label>Team</label><select id="mInvT"></select></div>'
+    +'<div class="fd"><label>Team</label><select id="mInvT" class="msel" style="width:100%"></select></div>'
     +(names.length?'':'<div class="msg">No contractors loaded — open the Board once.</div>')
     +'<div class="qinfo">Made from the saved quotation for #'+esc(o.offer)+'. If this contractor already has an invoice for it, the same number is reused.</div>'
     +'<button type="button" class="closebtn" id="mReopen">↩ Reopen site — back to To Assign</button>';
@@ -2088,7 +2088,7 @@ async function setSiteClosed(o,close,reason){
     const mn=e.target.closest('[data-man]'); if(mn){ e.stopPropagation(); openManual(mn.getAttribute('data-man')); return; }
     const tg=e.target.closest('[data-tog]'); if(tg){ const b=tg.getAttribute('data-tog'); if(unExpanded.has(b)) unExpanded.delete(b); else unExpanded.add(b); renderUn(); return; }
     const gi=e.target.closest('[data-ginv]'); if(gi){ const base=gi.getAttribute('data-ginv'); const items=unView().filter(o=>unBase(o.offer)===base);
-      const v=grpInvInfo({base:base,items:items}); if(v && confirm('Make invoice '+v.name+' Team '+v.team+' for #'+v.offer+'?')) reprintWorkOrder(v.name,v.team,v.offer); return; }
+      const v=grpInvInfo({base:base,items:items}); if(v) reprintWorkOrder(v.name,v.team,v.offer); return; }
     const all=e.target.closest('.unall'); if(all){ const base=all.getAttribute('data-grp'); const items=unView().filter(o=>unBase(o.offer)===base && unVisible(o)); openAssign(unGroupOrder({base:base,items:items})); return; }
     const c=e.target.closest('.ungrow')||e.target.closest('.uncard:not(.ungrp)'); if(!c) return; const o=unView()[+c.getAttribute('data-ui')]; if(!o) return;   // assigned cards open too — to cancel a wrong team
     if(o.closed){ openClosedSite(o); return; }
@@ -3327,6 +3327,41 @@ async function uploadForBooked(name,team,tm,q){
   await afterBookWithQuote(q,{name,team,offer,project:tm.project||q.client,city:tm.city||q.city,sales:tm.salesperson||q.sales,
     date:TODAY(),service:q.service,billTo:q.party==='person'?'fensterbau':'lingel',makeInvoice:true});
 }
+/* show what goes on the invoice; nothing is numbered, logged or downloaded until "Confirm" */
+function previewInvoice(w){
+  return new Promise(res=>{
+    setBox('');
+    const svcs=Object.keys(WO_RATES); if(w.service && !svcs.includes(w.service)) svcs.unshift(w.service);
+    const sq=+w.sqft||0, nPos=(w.items||[]).length;
+    const row=(l,v)=>'<div style="display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-bottom:1px solid #2a2f3a"><span style="color:var(--muted)">'+l+'</span><b style="text-align:right">'+v+'</b></div>';
+    document.getElementById('mTtl').textContent='Check invoice · #'+w.offer;
+    document.getElementById('mSub').textContent=w.invNo?('Already made: '+w.invNo+' — same number will be used'):'New invoice — number is given when you confirm';
+    document.getElementById('mBody').innerHTML=
+       row('Contractor',esc(w.contractor)+' · Team '+esc(w.team))
+      +row('Offer No.','#'+esc(w.offer))
+      +row('Customer',esc(w.customer||'—'))
+      +row('City',esc(w.city||'—'))
+      +row('Positions',String(nPos))
+      +row('Total sq.ft',sq.toFixed(2))
+      +'<div class="fd" style="margin-top:10px"><label>Work type</label><select id="pvSvc" class="msel" style="width:100%">'+svcs.map(x=>'<option'+(x===w.service?' selected':'')+'>'+esc(x)+'</option>').join('')+'</select></div>'
+      +'<div class="fd"><label>Rate (₹ per sq.ft)</label><input id="pvRate" type="number" inputmode="decimal" step="0.5" min="0" value="'+(+w.rate||0)+'"></div>'
+      +'<div class="fd"><label>Bill to</label><select id="pvBill" class="msel" style="width:100%">'+Object.keys(WO_CO).map(k=>'<option value="'+k+'"'+(k===(w.billTo||'lingel')?' selected':'')+'>'+esc(WO_CO[k].n)+'</option>').join('')+'</select></div>'
+      +'<div style="margin-top:12px;padding:12px;border-radius:8px;background:#222732;display:flex;justify-content:space-between;align-items:center"><span>Invoice amount</span><b id="pvAmt" style="font-size:20px;color:var(--hivis)"></b></div>'
+      +(sq>0?'':'<div class="qinfo err" style="margin-top:8px">⚠ 0 sq.ft read from the quotation — check before confirming.</div>');
+    const rate=document.getElementById('pvRate'), svc=document.getElementById('pvSvc'), bill=document.getElementById('pvBill');
+    const amt=()=>{ document.getElementById('pvAmt').textContent=inr(Math.round(sq*(+rate.value||0)*100)/100); };
+    svc.onchange=()=>{ if(WO_RATES[svc.value]!=null) rate.value=WO_RATES[svc.value]; amt(); };
+    rate.oninput=amt; amt();
+    let done=false; const finish=ok=>{ if(done) return; done=true; obs.disconnect(); res(ok); };
+    const obs=new MutationObserver(()=>{ if(modal.hidden) finish(false); }); obs.observe(modal,{attributes:true,attributeFilter:['hidden']});   // ✕ / Esc = cancel
+    showMErr(''); const go=document.getElementById('mGo'); go.textContent='✓ Confirm & make invoice'; go.className='mbtn go'; modal.hidden=false;
+    goHandler=()=>{ const r=+rate.value;
+      if(!(r>0)){ showMErr('Enter the rate'); return; }
+      if(r!==+w.rate || svc.value!==w.service || bill.value!==w.billTo){ w._logged=false; }   // changed → the sheet row is updated
+      w.rate=r; w.service=svc.value; w.billTo=bill.value;
+      finish(true); closeModal(); };
+  });
+}
 async function reprintWorkOrder(name,team,offer){
   let w=woGet(offer);
   if(!w){
@@ -3351,6 +3386,8 @@ async function reprintWorkOrder(name,team,offer){
   if(w.contractor && w.contractor!==name){   // saved invoice belongs to another contractor → fresh number for this one
     const ci=contractorInfo(name); w=Object.assign({},w,{invNo:'',woNo:'',_logged:false,kyc:null,code:ci.code,phone:ci.phone,addr:ci.addr}); }
   w.contractor=name; w.team=team;
+  setDot('dot','syncTxt','ok','Check the invoice details');
+  if(!(await previewInvoice(w))){ setDot('dot','syncTxt','ok','Invoice not made'); return; }
   try{ await makeWorkOrder(w); setDot('dot','syncTxt','ok','Invoice '+w.woNo+' downloaded'); }
   catch(e){ setDot('dot','syncTxt','err','Invoice failed: '+(e.message||e)); }
 }
