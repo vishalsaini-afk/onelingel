@@ -563,7 +563,7 @@ body{margin:0;background:var(--bg);font-family:'Spline Sans',sans-serif;color:va
     <div class="cvnote">No claim to send. Plan your sites by Offer No. before 9 pm, and file a Site Inspection report or a Handover form at every site visit — Measurement visits are approved automatically — just type the km you travelled for each one. Conveyance is worked out at the company rate. Add only toll, parking, auto/cab or stay bills, with a photo.</div>
   </div>
 
-  <div class="foot-note">Lingel Field Operations · Live status in teams · full history in Bookings · <b>version 7 Dec 2026 (custom rate)</b></div>
+  <div class="foot-note">Lingel Field Operations · Live status in teams · full history in Bookings · <b>version 7 Dec 2026 (check before invoice)</b></div>
 </div>
 
 <datalist id="dlSales"></datalist>
@@ -3305,6 +3305,7 @@ async function afterBookWithQuote(q, b){
   try{ if(!q.fromLib){ const dr=await LD.save(q.file,{offer:b.offer,kind:q.kind,customer:w.customer,site:b.project,salesperson:b.sales,positions:String(q.items.length),sqft:q.total.toFixed(2),items:q.kind==='quotation'?q.items.map(i=>({ref:i.ref,w:Math.round(i.w||0),h:Math.round(i.h||0),qty:1,sqft:+(+i.sqft||0).toFixed(2)})):undefined,by:SUP,app:'Team Availability'}); dSkip=!!(dr&&dr.skipped); } }
   catch(e){ qOk=false; console.warn(e); }
   if(!b.makeInvoice){ setDot('dot','syncTxt',qOk?'ok':'err', qOk?(dSkip?'Quotation was already saved · no invoice made':'Quotation saved · no invoice made (use 📄 Invoice when needed)'):'Quotation NOT saved online (kept on phone)'); return; }
+  if(!(await previewInvoice(w))){ woPut(w); setDot('dot','syncTxt',qOk?'ok':'err', (qOk?'Booked · quotation saved':'Booked · quotation NOT saved online')+' · invoice not made (use 📄 Invoice later)'); return; }
   try{ await makeWorkOrder(w); setDot('dot','syncTxt',qOk?'ok':'err', qOk?('Invoice '+w.woNo+' ready · '+(dSkip?'document was already saved — not uploaded again':'document saved')):('Invoice '+w.woNo+' ready · document NOT saved online ('+'kept on phone)')); }
   catch(e){ setDot('dot','syncTxt','err','Invoice failed: '+(e.message||e)); }
 }
