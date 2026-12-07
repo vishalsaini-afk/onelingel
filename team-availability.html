@@ -1866,7 +1866,7 @@ function unCard(o){ const i=unRows.findIndex(x=>x.offer===o.offer); const hp=pOp
   return '<div class="uncard'+(o.closed?' closed':((hp?' has-p':(hs?' has-s':''))+(o.assigned?' done':'')))+'" data-ui="'+i+'">'
     +'<div class="unh"><div><div class="unoff">'+(hp?'⚠ ':(hs?'📦 ':''))+'#'+esc(o.offer)+(o.code?' <span class="pdep code">'+esc(o.code)+'</span>':'')+' <span class="pdep">'+esc(o.dept||'')+'</span>'+unManBtn(o)+'</div><div class="uncl">'+esc(o.client||'—')+'</div></div>'+unState(o)+'</div>'
     +'<div class="unmeta">🧑‍💼 '+esc(o.sales||'—')+(o.location?' · 📍 '+esc(o.location):'')+'<br>🚚 Dispatched '+esc(o.dispatchDate?prettyDate(o.dispatchDate):'—')+(o.supervisor?' · 👔 '+esc(o.supervisor):'')+(o.startDate?' · ▶ '+esc(prettyDate(o.startDate)):'')+'</div>'
-    +(o.closed&&o.closedNote?'<div class="unmeta">🔒 '+esc(o.closedNote)+' · tap to reopen</div>':'')
+    +(o.closed?'<div class="unmeta">🔒 '+esc(o.closedNote||'Closed')+' · tap for 📄 invoice or reopen</div>':'')
     +pendingBox(o.pending)+'</div>'; }
 /* one sheet row can cover several orders ("83261/11,12") — count it once */
 function pendKey(p){ return p.id || [p.src||'',p.reqNo||'',p.offer||'',p.item||'',p.qty||'',p.dispatchDate||''].join('|'); }
@@ -2016,6 +2016,30 @@ function openCloseSite(o){
   goHandler=()=>{ const r=segVal('segClose')||'Closed', n=(document.getElementById('mCloseNote').value||'').trim(); closeModal();
     (o.members||[o.offer]).forEach(off=>setSiteClosed({offer:off},true,r+(n?' — '+n:''))); };
 }
+/* closed site → make the contractor's invoice (or reopen). Invoice uses the saved quotation, same as 📄 Invoice on a booked team. */
+function openClosedSite(o){
+  setBox('');
+  const guess=String(o.contractor||'').replace(/\s*·.*$/,'').trim();
+  const names=rows.map(r=>r.name);
+  document.getElementById('mTtl').textContent='#'+o.offer+' · Closed';
+  document.getElementById('mSub').textContent=(o.client||'')+(o.closedNote?' · '+o.closedNote:'');
+  document.getElementById('mBody').innerHTML=
+     '<div class="mdt" style="margin-top:4px">📄 Contractor invoice for this site</div>'
+    +'<div class="fd"><label>Contractor who did the work</label><select id="mInvC"><option value="">— Select contractor —</option>'
+    +names.map(n=>'<option'+(n.toLowerCase()===guess.toLowerCase()?' selected':'')+'>'+esc(n)+'</option>').join('')+'</select></div>'
+    +'<div class="fd"><label>Team</label><select id="mInvT"></select></div>'
+    +(names.length?'':'<div class="msg">No contractors loaded — open the Board once.</div>')
+    +'<div class="qinfo">Made from the saved quotation for #'+esc(o.offer)+'. If this contractor already has an invoice for it, the same number is reused.</div>'
+    +'<button type="button" class="closebtn" id="mReopen">↩ Reopen site — back to To Assign</button>';
+  const cSel=document.getElementById('mInvC'), tSel=document.getElementById('mInvT');
+  const fillT=()=>{ const r=rows.find(x=>x.name===cSel.value); const n=r?Math.max(1,r.teams.length):1; tSel.innerHTML=Array.from({length:n},(_,i)=>'<option value="'+(i+1)+'">Team '+(i+1)+'</option>').join(''); };
+  cSel.onchange=fillT; fillT();
+  document.getElementById('mReopen').onclick=()=>{ if(confirm('Reopen #'+o.offer+' ('+(o.client||'')+')?\n\nIt will come back to the To Assign list.')){ closeModal(); setSiteClosed(o,false,''); } };
+  showMErr(''); const go=document.getElementById('mGo'); go.textContent='📄 Make invoice'; go.className='mbtn go'; modal.hidden=false;
+  goHandler=()=>{ const name=cSel.value, team=tSel.value||'1';
+    if(!name){ showMErr('Select the contractor who did the work'); return; }
+    closeModal(); reprintWorkOrder(name,team,o.offer); };
+}
 async function setSiteClosed(o,close,reason){
   const row=unRows.find(x=>x.offer===o.offer); if(!row) return;
   const before={closed:row.closed, closedNote:row.closedNote};
@@ -2048,7 +2072,7 @@ async function setSiteClosed(o,close,reason){
     const tg=e.target.closest('[data-tog]'); if(tg){ const b=tg.getAttribute('data-tog'); if(unExpanded.has(b)) unExpanded.delete(b); else unExpanded.add(b); renderUn(); return; }
     const all=e.target.closest('.unall'); if(all){ const base=all.getAttribute('data-grp'); const items=unView().filter(o=>unBase(o.offer)===base && unVisible(o)); openAssign(unGroupOrder({base:base,items:items})); return; }
     const c=e.target.closest('.ungrow')||e.target.closest('.uncard:not(.ungrp)'); if(!c) return; const o=unView()[+c.getAttribute('data-ui')]; if(!o) return;   // assigned cards open too — to cancel a wrong team
-    if(o.closed){ if(confirm('Reopen #'+o.offer+' ('+(o.client||'')+')?\n\nIt will come back to the To Assign list.')) setSiteClosed(o,false,''); return; }
+    if(o.closed){ openClosedSite(o); return; }
     openAssign(o); });
   renderUn(); if(DISPATCH_API) setTimeout(()=>loadDispatch(false,true), 1500);
 })();
@@ -3296,6 +3320,8 @@ async function reprintWorkOrder(name,team,offer){
       woPut(w);
     }catch(e){ setDot('dot','syncTxt','err','No quotation saved for #'+offer); alert('No quotation or production sheet saved yet for #'+offer+'.\n\nUpload it in any app (SiteLog, Offer Upload, QR Quality…) and tap this again — the invoice is made from it.'); return; }
   }
+  if(w.contractor && w.contractor!==name){   // saved invoice belongs to another contractor → fresh number for this one
+    const ci=contractorInfo(name); w=Object.assign({},w,{invNo:'',woNo:'',_logged:false,kyc:null,code:ci.code,phone:ci.phone,addr:ci.addr}); }
   w.contractor=name; w.team=team;
   try{ await makeWorkOrder(w); setDot('dot','syncTxt','ok','Invoice '+w.woNo+' downloaded'); }
   catch(e){ setDot('dot','syncTxt','err','Invoice failed: '+(e.message||e)); }
