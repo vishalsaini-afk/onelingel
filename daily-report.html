@@ -281,6 +281,7 @@ async function handleFile(f){
     const got=[h.offer&&"offer no.",h.cust&&"customer",h.sales&&"salesperson"].filter(Boolean).length;
     $("#dropSub").textContent=got?"Details read from the quotation — check them below":"Couldn't read details — please type them in below";
     toast(got?"✓ Quotation read":"⚠ Could not read details — fill them in");
+    if(window.shareQuoteToLibrary) shareQuoteToLibrary(f,"Daily Report",{offer:h.offer,customer:h.cust,sales:h.sales,site:h.addr,positions:h.positions});
   }catch(e){
     console.error(e);
     $("#dropTitle").textContent="Tap to choose the quotation PDF";
@@ -411,6 +412,480 @@ renderRecent();
 flushQueue();
 window.addEventListener("online",flushQueue);
 
+</script>
+
+<script>
+/* ===== LINGEL ORDER DOCUMENTS (shared by every app) ==========================
+   1) Library: a quotation or production sheet uploaded ONCE in any app is saved
+      by Offer No; every other app loads it with "Load by Offer No".
+   2) Reader: LD.kind(file) tells a production sheet from a quotation, and
+      LD.parseProduction(file) reads a production sheet exactly like Corner Check.
+   Backend: hub Apps Script actions docSave / docGet / docList.               */
+(function(){
+  if (window.LD) return;
+  var HUB = "https://script.google.com/macros/s/AKfycbzTi9ihe1YpDEIkX7IdAnDqNl61rU3IDecHUetV4mmwAVezMbJSu_Ruxg4_CJnscVEH/exec";
+  var CACHE = 'lingel-docs-v1';
+  var PDFJS = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+  var PDFJS_W = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+  var LD = window.LD = {};
+  function api(){ return HUB; }
+  function key(o){ return String(o||'').trim().toUpperCase().replace(/\s+/g,''); }
+  function cacheUrl(o,k){ return './__orderdoc__/'+encodeURIComponent(key(o))+'/'+k; }
+  function b64ToBlob(b64){ var bin=atob(b64), u=new Uint8Array(bin.length); for(var i=0;i<bin.length;i++) u[i]=bin.charCodeAt(i); return new Blob([u],{type:'application/pdf'}); }
+  function toB64(blob){ return new Promise(function(res,rej){ var r=new FileReader(); r.onload=function(){ var s=String(r.result); res(s.slice(s.indexOf(',')+1)); }; r.onerror=rej; r.readAsDataURL(blob); }); }
+  function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g,function(m){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[m];}); }
+  function who(){ try{ var s=JSON.parse(localStorage.getItem('lingel_supervisor')||'null'); return (s&&s.name)||''; }catch(e){ return ''; } }
+
+  async function post(params){
+    var r = await fetch(api(), {method:'POST', body:new URLSearchParams(params)});
+    var t = (await r.text()).trim();
+    if (t.charAt(0)==='<') throw new Error('Backend not reachable. Check the hub script deployment.');
+    var d; try{ d=JSON.parse(t); }catch(e){ throw new Error('Backend reply not understood'); }
+    if (d && d.ok===false && !d.notFound && /supervisor list|unknown|password|pin/i.test(d.error||'')) throw new Error('Hub script not updated yet: install the document library and redeploy.');
+    return d;
+  }
+  async function keep(offer,kind,file,meta){ try{ var c=await caches.open(CACHE); await c.put(cacheUrl(offer,kind), new Response(file,{headers:{'Content-Type':'application/pdf','X-Meta':encodeURIComponent(JSON.stringify(meta||{}))}})); }catch(e){} }
+  async function local(offer,prefer){
+    var order = prefer==='quotation' ? ['quotation','production'] : ['production','quotation'];
+    try{ var c=await caches.open(CACHE);
+      for (var i=0;i<order.length;i++){ var r=await c.match(cacheUrl(offer,order[i])); if(!r) continue;
+        var meta=JSON.parse(decodeURIComponent(r.headers.get('X-Meta')||'%7B%7D')); var b=await r.blob();
+        return {file:new File([b], meta.name||(order[i]+'_'+key(offer)+'.pdf'), {type:'application/pdf'}), kind:order[i], meta:meta, offline:true}; }
+    }catch(e){}
+    return null;
+  }
+
+  /* ---------- library ---------- */
+  /* already in the library? → {exists, app, by, on, kinds} */
+  LD.has = async function(offer, kind){
+    try{ var r=await post({action:'docHas', offer:offer, kind:kind||'quotation'}); if(r&&r.ok) return r; }catch(e){}
+    /* hub without docHas → answer from the library list instead, so "upload once" still holds */
+    var l=await LD.listX(); if(!l) return {exists:false, offline:true};
+    var k=key(offer), hit=l.filter(function(x){ return key(x.offer)===k; });
+    var kinds=[]; hit.forEach(function(x){ (x.kinds||[x.kind]).forEach(function(t){ if(t && kinds.indexOf(t)<0) kinds.push(t); }); });
+    var want=kind||'quotation';
+    return {exists: kinds.indexOf(want)>=0 || (!kinds.length && hit.length>0), kinds:kinds, app:(hit[0]||{}).app||'', on:(hit[0]||{}).on||''};
+  };
+  /* UPLOAD ONCE: if the order already has this document, nothing is uploaded again —
+     only missing details (customer, salesperson, city, sq.ft) are filled in.
+     opts.replace = true sends a revised PDF on purpose. opts.fileUrl registers a Drive file without copying. */
+  LD.save = async function(file, meta, opts){       // meta: {offer, kind, customer, site, salesperson, positions, sqft, app}
+    meta = Object.assign({by:who()}, meta||{}); opts = opts||{};
+    if (!key(meta.offer)) throw new Error('No Offer No to save under');
+    if (!opts.replace){
+      var h = await LD.has(meta.offer, meta.kind);
+      if (h.exists){
+        if (meta.items && typeof meta.items!=='string') meta.items = JSON.stringify(meta.items);
+        try{ await post(Object.assign({action:'docSave'}, meta)); }catch(e){}          // details only, no file
+        return {ok:true, skipped:true, app:h.app, on:h.on, url:h.url};
+      }
+    }
+    /* sq.ft log: a production sheet always carries its per-window areas, whichever app saves it */
+    if (meta.kind==='production' && !meta.items){
+      try{ var pr = await LD.parseProduction(file, {drawings:false});
+        var its = pr.positions.map(function(p){ return {ref:p.ref, w:Math.round(p.w||0), h:Math.round(p.h||0), qty:p.qty||1, sqft:+(p.sqft||0).toFixed(2), series:p.series||''}; });
+        meta.items = its;
+        if (!meta.sqft) meta.sqft = its.reduce(function(a,p){return a+p.sqft;},0).toFixed(2);
+        if (!meta.positions) meta.positions = String(its.length);
+        if (!meta.customer) meta.customer = pr.customer||'';
+        if (!meta.salesperson) meta.salesperson = pr.sales||'';
+      }catch(e){}
+    }
+    if (meta.items && typeof meta.items!=='string') meta.items = JSON.stringify(meta.items);
+    await keep(meta.offer, meta.kind, file, Object.assign({}, meta, {name:file.name}));
+    var send = Object.assign({action:'docSave'}, meta);
+    if (opts.replace) send.replace = '1';
+    if (opts.fileUrl) send.fileUrl = opts.fileUrl; else send.data = await toB64(file);
+    var r = await post(send);
+    if (r && r.ok===false && send.fileUrl && /PDF missing/i.test(r.error||'')){   // hub can't open that Drive file → send the PDF itself
+      delete send.fileUrl; send.data = await toB64(file); r = await post(send); }
+    if (!r || !r.ok) throw new Error((r&&r.error)||'Save failed');
+    return r;
+  };
+  /* save quietly after an app reads a PDF; never blocks or throws */
+  LD.saveQuiet = function(file, meta){ try{ LD.save(file, meta).then(function(r){ if(r&&r.skipped) console.info('Already in the library ('+(r.app||'')+' '+(r.on||'')+') — not uploaded again'); }).catch(function(e){ console.warn('Library save failed:', e.message); }); }catch(e){} };
+  LD.load = async function(offer, prefer){         // → {file, kind, meta, offline}
+    if (!key(offer)) throw new Error('Enter an Offer No.');
+    var r;
+    try{ r = await post({action:'docGet', offer:offer, prefer:prefer||'production'}); }
+    catch(e){ var l=await local(offer,prefer); if(l) return l; throw e; }
+    if (r && r.ok && r.data){
+      var file = new File([b64ToBlob(r.data)], r.name||(r.kind+'_'+key(offer)+'.pdf'), {type:'application/pdf'});
+      delete r.data; await keep(offer, r.kind, file, r);
+      return {file:file, kind:r.kind, meta:r, offline:false};
+    }
+    var l2 = await local(offer,prefer); if (l2) return l2;
+    throw new Error((r&&r.error)||('Nothing saved for '+offer));
+  };
+  LD.api = api;
+  LD.listX = async function(){ try{ var r=await post({action:'docList'}); return (r&&r.ok&&r.list)?r.list:null; }catch(e){ return null; } };   // null = server did not answer
+  LD.list = async function(){ return (await LD.listX())||[]; };
+
+  /* ---------- orders split into parts: 23456/7, 23456/8, 23456/9 (one quotation each) ----------
+     LD.parts("23456/7/8/9") → {base:'23456', parts:['7','8','9']}   ·   "23456" → all parts            */
+  LD.parts = function(o){
+    var t=String(o==null?'':o).trim(), m=t.match(/\d{3,7}/);
+    if (!m) return {base:key(t), parts:[]};
+    /* every number after a "/" or "," is its own part: 23456/7/8, 23456/7,8, 23456/7, 23456/8 → 7, 8 (a repeated base is skipped) */
+    var parts=[]; t.slice(m.index+m[0].length).split(/[\/,&+]|\band\b/i).forEach(function(tok){
+      var d=(tok.match(/\d+/g)||[]); d.forEach(function(x){ if(x===m[0]||x.length>4) return; x=String(+x); if(parts.indexOf(x)<0) parts.push(x); }); });
+    return {base:m[0], parts:parts};
+  };
+  LD.joinParts = function(base, parts){ return parts.length ? base+'/'+parts.join('/') : base; };
+  /* Every saved part of a multi-part (or base-only) Offer No → {docs:[{file,kind,meta,offer,part}], missing:['9'], combined:'23456/7/8'} */
+  LD.loadMany = async function(offer, prefer, onProgress){
+    var want=LD.parts(offer), list=await LD.listX();
+    if (!list) list=await LD.listX();                      // one retry — Apps Script is sometimes slow
+    if (!list) throw new Error('Could not get the list of saved quotations (internet or server slow). Try again.');
+    var hits=[], seen={};
+    list.forEach(function(x){ var p=LD.parts(x.offer), k=key(x.offer);
+      if (p.base!==want.base || seen[k]) return;
+      if (want.parts.length && !p.parts.some(function(q){ return want.parts.indexOf(q)>=0; })) return;
+      seen[k]=1; hits.push(x); });
+    hits.sort(function(a,b){ return (+LD.parts(a.offer).parts[0]||0)-(+LD.parts(b.offer).parts[0]||0); });
+    var out=new Array(hits.length), failed=[], done=0;
+    async function one(i){
+      var h=hits[i];
+      for (var t=0;t<2;t++){                               // each PDF gets a second try
+        try{ var r=await LD.load(h.offer, prefer), pp=LD.parts(h.offer).parts;
+          out[i]={file:r.file, kind:r.kind, meta:Object.assign({offer:h.offer}, r.meta||{}), offer:h.offer, part:pp.join('/'), offline:r.offline}; break; }
+        catch(e){ if(t===1) failed.push(h.offer); }
+      }
+      done++; if (onProgress) try{ onProgress(done, hits.length); }catch(e){}
+    }
+    for (var i=0;i<hits.length;i+=3){ var batch=[]; for (var k=i;k<Math.min(i+3,hits.length);k++) batch.push(one(k)); await Promise.all(batch); }
+    var docs=out.filter(Boolean), got=[];
+    docs.forEach(function(d){ LD.parts(d.offer).parts.forEach(function(q){ if(got.indexOf(q)<0) got.push(q); }); });
+    var missing=want.parts.filter(function(q){ return got.indexOf(q)<0; });
+    got.sort(function(a,b){return a-b;});
+    return {docs:docs, missing:missing, failed:failed, found:hits.length, combined:LD.joinParts(want.base, got)};
+  };
+  /* tag for positions that came from one part of a split order: "[/8] " */
+  LD.partTag = function(meta){ return meta && meta.partCount>1 && meta.part ? '[/'+meta.part+'] ' : ''; };
+
+  /* "Load by Offer No" dialog.
+     onLoaded(file, kind, meta, offline) — called once per document (meta.part / partCount set for split orders).
+     opts.onMany(docs, combined) — if given, a split order is handed over in ONE call instead.            */
+  LD.openLoader = function(onLoaded, preset, prefer, opts){
+    opts = opts||{};
+    var old=document.getElementById('ldDlg'); if(old) old.remove();
+    var w=document.createElement('div'); w.id='ldDlg';
+    w.style.cssText='position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;padding:16px';
+    w.innerHTML='<div style="background:#1a1e25;color:#e8e4d9;border:1px solid #2a2f3a;border-top:4px solid #ffce1f;border-radius:12px;padding:18px;width:100%;max-width:380px;font-family:\'Spline Sans\',system-ui,sans-serif">'
+      +'<div style="font-family:Archivo,sans-serif;font-weight:900;font-size:17px;margin-bottom:4px">Load by Offer No</div>'
+      +'<div style="font-size:12px;color:#7c8694;margin-bottom:12px">Uses the production sheet or quotation already uploaded in any app</div>'
+      +'<input id="ldOff" list="ldDl" autocomplete="off" placeholder="e.g. 79173/3" style="width:100%;box-sizing:border-box;padding:11px 13px;font-size:16px;border-radius:8px;border:1px solid #2a2f3a;background:#222732;color:#e8e4d9">'
+      +'<datalist id="ldDl"></datalist>'
+      +'<div id="ldMsg" style="min-height:18px;font-size:12px;margin:8px 0;color:#7c8694"></div>'
+      +'<div style="display:flex;gap:8px"><button id="ldX" type="button" style="flex:1;padding:11px;border-radius:8px;border:1px solid #2a2f3a;background:transparent;color:#7c8694;font-weight:700">Cancel</button>'
+      +'<button id="ldGo" type="button" style="flex:1;padding:11px;border-radius:8px;border:none;background:#ffce1f;color:#111;font-weight:700">Load →</button></div></div>';
+    document.body.appendChild(w);
+    var inp=w.querySelector('#ldOff'), msg=w.querySelector('#ldMsg'), go=w.querySelector('#ldGo');
+    if (preset) inp.value=preset;
+    setTimeout(function(){ inp.focus(); },50);
+    var known=null;
+    function hint(){ if(!known) return; var t=inp.value.trim(), pp=LD.parts(t); if(!pp.base||pp.base.length<4){ msg.textContent=''; return; }
+      var hs=known.filter(function(x){ return LD.parts(x.offer).base===pp.base; }).map(function(x){ return x.offer; });
+      hs=hs.filter(function(o,i){ return hs.indexOf(o)===i; });
+      msg.style.color='#7c8694'; msg.textContent = hs.length ? hs.length+' saved for '+pp.base+': '+hs.join(', ') : 'Nothing saved yet for '+pp.base; }
+    inp.addEventListener('input',hint);
+    LD.list().then(function(list){ known=list; hint(); w.querySelector('#ldDl').innerHTML=list.map(function(x){
+      var tag=(x.kinds||[]).map(function(k){return k==='production'?'Production sheet':'Quotation';}).join(' + ');
+      return '<option value="'+esc(x.offer)+'">'+esc((x.customer||'')+(tag?' · '+tag:''))+'</option>'; }).join(''); });
+    function close(){ w.remove(); }
+    w.querySelector('#ldX').onclick=close;
+    w.addEventListener('click',function(e){ if(e.target===w) close(); });
+    async function run(){
+      var off=inp.value.trim(); if(!off){ msg.style.color='#ef4444'; msg.textContent='Enter an Offer No.'; return; }
+      go.disabled=true; msg.style.color='#7c8694'; msg.textContent='Loading…';
+      try{
+        var pp=LD.parts(off), many=pp.parts.length!==1, res=null;
+        /* one part (71071/72) → that PDF. Several parts (71071/72/73) → a combined PDF saved under that full number wins.
+           Just the number (71071) → ALWAYS every quote saved for it; the server's single answer is never trusted here
+           (it used to return only one quote, e.g. 71071/72). */
+        if (!many){ try{ res=await LD.load(off, prefer); }catch(e){ many=true; } }
+        else if (pp.parts.length>1){ try{ res=await LD.load(off, prefer); many=false; }catch(e){} }
+        if (!many){ close(); await onLoaded(res.file, res.kind, Object.assign({offer:off}, res.meta||{}), res.offline); return; }
+        msg.textContent='Finding every quote saved for '+pp.base+'…';
+        var M=await LD.loadMany(off, prefer, function(d,n){ msg.textContent='Loading '+d+' of '+n+' quotes for '+pp.base+'…'; });
+        if (!M.docs.length){
+          if (!M.found){ try{ res=await LD.load(off, prefer); close(); await onLoaded(res.file, res.kind, Object.assign({offer:off}, res.meta||{}), res.offline); return; }catch(e){} }
+          throw new Error(M.found ? 'Found '+M.found+' saved for '+pp.base+' but none would download — check internet and try again' : 'Nothing saved for '+off);
+        }
+        var warn=[];
+        if (M.missing.length) warn.push('Not uploaded yet: part '+M.missing.map(function(x){return '/'+x;}).join(', '));
+        if (M.failed.length) warn.push('Could not download: '+M.failed.join(', '));
+        if (warn.length && !confirm(warn.join('\n')+'\n\nContinue with '+M.docs.map(function(d){return d.offer;}).join(', ')+'?')){ go.disabled=false; msg.textContent=''; return; }
+        close();
+        M.docs.forEach(function(d){ d.meta.part=d.part; d.meta.partCount=M.docs.length; d.meta.combined=M.combined; });
+        if (opts.onMany){ await opts.onMany(M.docs, M.combined); return; }
+        for (var i=0;i<M.docs.length;i++){ var d=M.docs[i]; await onLoaded(d.file, d.kind, d.meta, d.offline); }
+      }
+      catch(e){ go.disabled=false; msg.style.color='#ef4444'; msg.textContent=e.message||String(e); }
+    }
+    go.onclick=run; inp.addEventListener('keydown',function(e){ if(e.key==='Enter') run(); });
+  };
+
+  /* ---------- reading PDFs ---------- */
+  function loadScript(src){ return new Promise(function(res,rej){ var s=document.createElement('script'); s.src=src; s.onload=res; s.onerror=function(){rej(new Error('Could not load '+src));}; document.head.appendChild(s); }); }
+  LD.pdfjs = async function(){
+    if (!window.pdfjsLib) await loadScript(PDFJS);
+    try{ if (!window.pdfjsLib.GlobalWorkerOptions.workerSrc) window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_W; }catch(e){}
+    return window.pdfjsLib;
+  };
+  /* 'production' if the PDF is a Lingel production sheet, else 'quotation' */
+  LD.kind = async function(file){
+    var lib = await LD.pdfjs();
+    var pdf = await lib.getDocument({data:new Uint8Array(await file.arrayBuffer())}).promise;
+    var tc = await (await pdf.getPage(1)).getTextContent();
+    var t = tc.items.map(function(i){return i.str;}).join(' ');
+    return /Order-Pos\.?\s*:/.test(t) || /Dokument-Nr\.?\s*:/.test(t) ? 'production' : 'quotation';
+  };
+
+  /* Production sheet reader — same rules as Corner Check.
+     → {offer, customer, admin, sales, color, material, positions:[{ref,no,qty,w,h,sqft,nS,nM,fixed,system,frameType,series,method,connector,frame,sashes,mW,mH,mArt,drawing}], drawings:Promise} */
+  var NUM=/^\d{2,5}[,.]\d{1,2}$/;
+  function num(s){ return parseFloat(String(s).replace(',','.')); }
+  LD.parseProduction = async function(file, opts){
+    opts = opts||{};
+    var lib = await LD.pdfjs();
+    var pdf = await lib.getDocument({data:new Uint8Array(await file.arrayBuffer())}).promise;
+    var lines=[];
+    for (var pn=1; pn<=pdf.numPages; pn++){
+      if (opts.progress) opts.progress('Reading page '+pn+' of '+pdf.numPages+'…');
+      var page=await pdf.getPage(pn), vp=page.getViewport({scale:1}), tc=await page.getTextContent(), toks=[];
+      tc.items.forEach(function(it){ if(!it.str||!it.str.trim()) return; var x=it.transform[4], y=vp.height-it.transform[5], cw=(it.width||0)/Math.max(1,it.str.length);
+        var idx=0; it.str.split(/(\s+)/).forEach(function(part){ if(part.trim()) toks.push({s:part,x:x+idx*cw,y:y,page:pn}); idx+=part.length; }); });
+      toks.sort(function(a,b){return a.y-b.y||a.x-b.x;});
+      var rows=[]; toks.forEach(function(t){ var r=rows.find(function(r){return Math.abs(r.y-t.y)<2.5;}); r?r.toks.push(t):rows.push({y:t.y,toks:[t]}); });
+      rows.sort(function(a,b){return a.y-b.y;}).forEach(function(r){ r.toks.sort(function(a,b){return a.x-b.x;});
+        lines.push({page:pn,y:r.y,toks:r.toks,text:r.toks.map(function(t){return t.s;}).join(' ')}); });
+    }
+    var full=lines.map(function(l){return l.text;}).join('\n');
+    var g=function(re,s){ var m=(s==null?full:s).match(re); return m?m[1].trim():''; };
+    var out={offer:g(/Dokument-Nr\.?\s*:\s*(\S+)/), customer:g(/Customer:\s*(.+?)\s+Administrator:/), admin:g(/Administrator:\s*([^\n]+)/),
+      sales:g(/Sales by:\s*([^\n]+)/), addr:(g(/Delivery Address:\s*([\s\S]*?)\n\s*Tel\.?\s*:/)||g(/Delivery Address:\s*([^\n]*)/)).replace(/\s*\n\s*/g,', ').replace(/^[,\s]+|[,\s]+$/g,'').replace(/(,\s*){2,}/g,', '), color:'', material:/System\s*:\s*u?PVC/i.test(full)?'upvc':'alu', positions:[]};
+    var ops=lines.map(function(l,i){return /Order-Pos\.?\s*:/.test(l.text)?i:-1;}).filter(function(i){return i>=0;});
+    var blocks=[];
+    ops.forEach(function(oi,k){
+      var end=k+1<ops.length?ops[k+1]:lines.length, bl=lines.slice(oi,end), L0=lines[oi];
+      var txt=bl.map(function(l){return l.text;}).join('\n');
+      var ref=g(/Order-Pos\.?\s*:\s*(.*?)\s*(?:Color:|Quantity:|$)/,L0.text), contY=L0.y;
+      var nx=lines[oi+1];
+      if (nx&&nx.page===L0.page&&nx.y-L0.y<14&&nx.text.indexOf(':')<0&&nx.text.length<=24){ ref+=' '+nx.text.trim(); contY=nx.y; }
+      if (!out.color) out.color=g(/Color:\s*(\S+)/,L0.text);
+      var p={ref:ref, qty:+g(/Quantity:\s*(\d+)/,L0.text)||1,
+        system:g(/System\s*:\s*(?:Aluminium\s*-\s*)?([^\n]+?)(?:\s{2,}|$)/m,txt), series:g(/Lingel\s*([\d.]+)/,txt),
+        frameType:g(/Frame\s*:\s*([^\n]+)/,txt), method:g(/Method\s*:\s*([A-Za-z ]+?)(?:,|\n|$)/,txt), connector:g(/Corner Connector\s*:\s*(\S+)/,txt),
+        frame:null, fixed:false, sashes:[], nS:0, nM:0, drawing:''};
+      var hi=bl.findIndex(function(l){return /^Nr\b/.test(l.text)&&l.text.indexOf('Artikel')>=0;});
+      if (hi>=0){ var H=bl[hi], arts=H.toks.filter(function(t){return t.s==='Artikel';}), nrMax=arts[0].x-3, colMax=arts[1]?arts[1].x-3:arts[0].x+150;
+        var tl=[]; for (var i=hi+1;i<bl.length;i++){ var l=bl[i]; if(l.page!==H.page||/^(Connectors|Sliding|Shutter|Hardware|ISO|Production)/.test(l.text)) break; tl.push.apply(tl, l.toks.filter(function(t){return t.x<colMax;})); }
+        var nums=tl.filter(function(t){return NUM.test(t.s);}), rws=[];
+        nums.forEach(function(t){ var r=rws.find(function(r){return Math.abs(r.y-t.y)<2.5;}); r?r.n.push(t):rws.push({y:t.y,n:[t]}); });
+        rws.sort(function(a,b){return a.y-b.y;});
+        rws.forEach(function(r,i){ if(r.n.length<2) return; r.n.sort(function(a,b){return a.x-b.x;}); var ny=rws[i+1]?rws[i+1].y:1e9, lim=Math.min(ny-2.5,r.y+16);
+          var art=tl.filter(function(t){return /[A-Za-z]/.test(t.s)&&t.x<r.n[0].x-1&&t.y>=r.y-3&&t.y<lim;}).sort(function(a,b){return a.y-b.y||a.x-b.x;}).map(function(t){return t.s;}).join('');
+          var nr=tl.find(function(t){return t.x<nrMax+6&&/^\d{1,2}$/.test(t.s)&&t.y>=r.y-3&&t.y<lim;});
+          var o={art:art,w:num(r.n[0].s),h:num(r.n[1].s),nr:nr?+nr.s:0};
+          if (o.nr) p.sashes.push(o); else if (!p.frame) p.frame=o; });
+        if (!p.frame&&p.sashes.length===1){ p.frame=p.sashes[0]; p.frame.nr=0; p.sashes=[]; p.fixed=true; }
+      }
+      if (!p.frame) p.frame={art:'',w:0,h:0};
+      p.nS=p.sashes.length;
+      var cut=function(name){ var re=new RegExp(name+'[^\\n]*?(\\d{2,5}[,.]\\d)\\s+45\\s+45\\s+([UOLR])\\b','g'), m, w=0, h=0, n=0;
+        while((m=re.exec(txt))){ n++; if(/[UO]/.test(m[2])) w=w||num(m[1]); else h=h||num(m[1]); } return {n:n,w:w,h:h}; };
+      var ms=cut('Aluminium Sliding Sash');
+      p.nM=Math.ceil(ms.n/4); p.mW=ms.w; p.mH=ms.h; p.mArt=g(/(\S+?-FB-\S+)/,txt);
+      p.no=parseInt(ref,10)||k+1;
+      p.w=p.frame.w; p.h=p.frame.h;
+      p.sqft=p.w&&p.h ? p.w*p.h*p.qty/92903.04 : 0;          // mm² → sq.ft, times quantity
+      blocks.push({p:p,page:L0.page,y0:contY+6});
+      out.positions.push(p);
+    });
+    out.positions.sort(function(a,b){return a.no-b.no;});
+    out.drawings = opts.drawings===false ? Promise.resolve() : extractDrawings(pdf,blocks);
+    return out;
+  };
+  async function extractDrawings(pdf,blocks){
+    var byPage={}; blocks.forEach(function(b){ (byPage[b.page]=byPage[b.page]||[]).push(b); });
+    for (var pg in byPage){
+      var page=await pdf.getPage(+pg), S=2, vp=page.getViewport({scale:S});
+      var cv=document.createElement('canvas'); cv.width=vp.width; cv.height=vp.height; var ctx=cv.getContext('2d');
+      ctx.fillStyle='#fff'; ctx.fillRect(0,0,cv.width,cv.height); await page.render({canvasContext:ctx,viewport:vp}).promise;
+      byPage[pg].forEach(function(b){ try{ var x0=25,x1=188,y0=b.y0,y1=Math.min(vp.height/S,y0+330); if(y1-y0<30) return;
+        var c=document.createElement('canvas'); c.width=(x1-x0)*S; c.height=Math.round((y1-y0)*S); var cx=c.getContext('2d'); cx.drawImage(cv,x0*S,y0*S,c.width,c.height,0,0,c.width,c.height);
+        var d=cx.getImageData(0,0,c.width,c.height).data, first=-1, blank=0, cutY=c.height;
+        for (var y=0;y<c.height;y++){ var ink=false; for (var x=0;x<c.width;x+=2){ var i=(y*c.width+x)*4; if(d[i]+d[i+1]+d[i+2]<600){ink=true;break;} }
+          if (ink){ if(first<0) first=y; blank=0; } else if (first>=0){ blank++; if(y-first>100*S&&blank>=7*S){ cutY=y-blank+1; break; } } }
+        var o=document.createElement('canvas'); o.width=c.width; o.height=cutY; o.getContext('2d').drawImage(c,0,0);
+        var t=trimWhite(o); if(t) b.p.drawing=t; }catch(e){} });
+    }
+  }
+  function trimWhite(c){ var x=c.getContext('2d'), d=x.getImageData(0,0,c.width,c.height).data, a=c.width, b=c.height, r=-1, s=-1;
+    for (var y=0;y<c.height;y++) for (var X=0;X<c.width;X++){ var i=(y*c.width+X)*4; if(d[i]+d[i+1]+d[i+2]<690){ if(X<a)a=X; if(X>r)r=X; if(y<b)b=y; if(y>s)s=y; } }
+    if (r<0) return ''; var P=6; a=Math.max(0,a-P); b=Math.max(0,b-P); r=Math.min(c.width,r+P); s=Math.min(c.height,s+P);
+    var w=r-a, h=s-b, k=Math.min(1,560/Math.max(w,h)); var o=document.createElement('canvas'); o.width=Math.round(w*k); o.height=Math.round(h*k);
+    var ox=o.getContext('2d'); ox.fillStyle='#fff'; ox.fillRect(0,0,o.width,o.height); ox.drawImage(c,a,b,w,h,0,0,o.width,o.height); return o.toDataURL('image/jpeg',.82); }
+
+  /* ---------- order details from a quotation OR production sheet (same rules as Team Availability) ----------
+     LD.readMeta(file) → {kind, offer, customer, party:'dealer'|'person'|'', billTo:'lingel'|'fensterbau'|'',
+                          sales, city, sqft, positions, items:[{ref,w,h,qty,sqft}], service}
+     Dealer (business name) → bill to Lingel · person → Fensterbau.
+     LD.DEALER_NAMES: dealers who trade under their own name.  LD.knownSales: names to match the salesperson to. */
+  LD.DEALER_NAMES = ['Rajesh Chawla'];
+  LD.knownSales = function(){ return []; };
+  var BIZ_RE=/\b(m\/s|enterprises?|traders?|trading|associates|agenc(y|ies)|industr(y|ies)|fabricat\w*|interiors?|builders?|developers?|construct\w*|infra\w*|glass|alumin\w*|windows?|doors?|fa[cç]ade|systems|solutions|corporation|corp|company|co\.|& ?co|group|pvt|private|ltd|limited|llp|inc|estate|realty|projects?|hardware|studio|architects?|consultants?|exports?|imports?|sales|marketing|services|works|store|mart|center|centre|homes)\b/i;
+  var PERSON_RE=/^\s*(mr|mrs|ms|miss|dr|smt|shri|sh)\.?\s+[a-z]/i;
+  LD.party = function(name){
+    var n=String(name||'').trim(); if(!n) return '';
+    if (LD.DEALER_NAMES.some(function(d){ return n.toLowerCase().indexOf(d.toLowerCase())>=0; })) return 'dealer';
+    if (/^\s*m\/s\b/i.test(n) || BIZ_RE.test(n)) return 'dealer';
+    if (PERSON_RE.test(n)) return 'person';
+    return n.split(/\s+/).length<=4 ? 'person' : '';
+  };
+  var CITIES=['New Delhi','Delhi','Gurugram','Gurgaon','Greater Noida','Noida','Faridabad','Ghaziabad','Manesar','Sohna','Sonipat','Panipat','Karnal','Rohtak','Rewari','Bahadurgarh','Jhajjar','Jaipur','Udaipur','Chandigarh','Mohali','Panchkula','Zirakpur','Ludhiana','Amritsar','Jalandhar','Patiala','Bathinda','Dehradun','Haridwar','Rishikesh','Haldwani','Moradabad','Shimla','Solan','Kasauli','Lucknow','Kanpur','Agra','Meerut','Patna','Jehanabad','Gaya','Jammu','Srinagar','Mumbai','Pune','Bengaluru','Bangalore','Hyderabad','Chennai','Kolkata','Ahmedabad','Indore','Bhopal'];
+  LD.city = function(txt){
+    var t=String(txt||'');
+    for (var i=0;i<CITIES.length;i++){ if (new RegExp('\\b'+CITIES[i].replace(/ /g,'\\s+')+'\\b','i').test(t)) return CITIES[i]; }
+    var m=t.match(/([A-Za-z][A-Za-z .]{2,30}?)\s*[-,]?\s*\b\d{6}\b/);
+    return m ? m[1].trim().split(/[,]/).pop().trim() : '';
+  };
+  LD.sales = function(raw){
+    var s=String(raw||'').replace(/^(Mr|Mrs|Ms|Sh|Shri)\.?\s+/i,'').split(/\s{2,}|[|,:]|\+?\d{6,}|Mob|Phone|Tel|E-?mail/i)[0].trim();
+    if (!s) return '';
+    try{ var known=LD.knownSales()||[], first=s.split(/\s+/)[0].toLowerCase();
+      var hit=known.find(function(n){return n.toLowerCase()===s.toLowerCase();})||known.find(function(n){return n.split(/\s+/)[0].toLowerCase()===first;});
+      if (hit) return hit; }catch(e){}
+    return s.slice(0,40);
+  };
+  async function quoteMeta(file){
+    var lib=await LD.pdfjs();
+    var normNum=function(v){ var n=parseFloat(String(v).replace(/\./g,'').replace(',','.')); return isFinite(n)?n:null; };
+    var RE_LBL=/^(?:\d{1,3}-|Add-|ADD-)/i, RE_MEAS=/([A-Za-z]\d?)=([\d.,]+)/g;
+    var qLabel=function(l){ var mi=l.search(/\s+[A-Za-z]\d?=[\d.,]+;/); return (mi>=0?l.slice(0,mi):l).trim(); };
+    var pdf=await lib.getDocument({data:new Uint8Array(await file.arrayBuffer())}).promise;
+    var all=[], offer='', client='', text='', salesRaw='', addrFrom=-1, hdr=null;
+    for (var pn=1;pn<=pdf.numPages;pn++){
+      var pgo=await pdf.getPage(pn), tc=await pgo.getTextContent(), sp=[];
+      tc.items.forEach(function(it){ if(it.str) sp.push({x:it.transform[4],y:it.transform[5],str:it.str}); });
+      if (pn===1 && typeof quoteHeaderLeft==='function') hdr=quoteHeaderLeft(sp, pgo.getViewport({scale:1}).width);
+      sp.sort(function(a,b){return b.y-a.y;});
+      var bk=[]; sp.forEach(function(s){ var b=bk.find(function(b){return Math.abs(s.y-b.y)<5;}); b?b.items.push(s):bk.push({y:s.y,items:[s]}); });
+      bk.sort(function(a,b){return b.y-a.y;}).forEach(function(b){
+        var ln=b.items.sort(function(a,c){return a.x-c.x;}).map(function(o){return o.str;}).join(' ').replace(/\s+/g,' ').trim();
+        text+=' '+ln;
+        var nr=ln.match(/(?:Nr|Offer|Quotation)[^0-9]*([0-9]{4,7}\/[0-9]{1,3})/i)||ln.match(/\b([0-9]{4,7}\/[0-9]{1,3})\b/);
+        if (nr&&!offer&&!/Tel|Fax|Phone/i.test(ln)) offer=nr[1];
+        var cl=ln.match(/(Mr|Mrs|Ms|M\/s)\.?\s+\S.*/i);
+        if (cl&&!client&&!/Sales|Manager|Sr\./i.test(ln)){ client=ln.trim(); addrFrom=all.length; }
+        var sm=ln.match(/Sales\s*(?:Manager|Person|Executive|by|Engineer)?\s*[:\-]\s*(.+)/i)||ln.match(/Sales\s+(?:Manager|Person|Executive)\s+(.+)/i);
+        if (sm&&!salesRaw) salesRaw=sm[1];
+        all.push(ln);
+      });
+    }
+    var cur=null, blocks=[];
+    all.forEach(function(ln){ if(RE_LBL.test(ln)){ cur={label:qLabel(ln),text:ln}; blocks.push(cur); } else if(cur) cur.text+=' '+ln; });
+    var items=[], seen={};
+    blocks.forEach(function(b){
+      var tk={}, m; RE_MEAS.lastIndex=0;
+      while((m=RE_MEAS.exec(b.text))){ if(tk[m[1]]==null) tk[m[1]]=normNum(m[2]); }
+      var W=null,H=null;
+      if (tk.B!=null&&tk.H!=null){W=tk.B;H=tk.H;} else if (tk.L!=null&&tk.A!=null){W=tk.L;H=tk.A;}
+      if (W==null||H==null) return;
+      var ref=b.label||('Position '+(items.length+1));
+      if (seen[ref]==null) seen[ref]=1; else { seen[ref]++; ref+=' ('+seen[ref]+')'; }
+      items.push({ref:ref,w:Math.round(W),h:Math.round(H),qty:1,sqft:+((W*H)/(304.8*304.8)).toFixed(2)});
+    });
+    if (hdr && hdr.customer) client=hdr.customer;
+    var rawClient=client.split(/\s{2,}|,|\|/)[0].trim();
+    var addrTxt=(hdr&&hdr.customer)?hdr.address.join(', '):(addrFrom>=0?all.slice(addrFrom,addrFrom+6).join(', '):'');
+    var upvc=/u\s*pvc|\bpvc\b/i.test(text), alu=/alumin/i.test(text);
+    var city=(hdr&&hdr.customer)?(LD.city(addrTxt)||addrCity(hdr.address)):(LD.city(addrTxt)||LD.city(text.slice(0,1500)));
+    return {kind:'quotation', offer:offer, customer:client.replace(/^(M\/s|Mr|Mrs|Ms)\.?\s*/i,'').split(/\s{2,}|,|\|/)[0].trim().slice(0,60),
+      party:LD.party(rawClient), sales:LD.sales(salesRaw), city:city, site:addrTxt.slice(0,120),
+      items:items, service:(upvc&&!alu)?'UPVC Windows & Doors':'Aluminium Windows & Doors'};
+  }
+  LD.readMeta = async function(file){
+    var kind='quotation'; try{ kind=await LD.kind(file); }catch(e){}
+    var m;
+    if (kind==='production'){
+      var r=await LD.parseProduction(file,{drawings:false});
+      m={kind:'production', offer:r.offer, customer:r.customer||'', party:LD.party(r.customer), sales:LD.sales(r.sales), city:LD.city(r.addr), site:r.addr||'',
+         items:r.positions.map(function(p){ return {ref:p.ref,w:Math.round(p.w||0),h:Math.round(p.h||0),qty:p.qty||1,sqft:+(p.sqft||0).toFixed(2),series:p.series||''}; }),
+         service:r.material==='upvc'?'UPVC Windows & Doors':'Aluminium Windows & Doors'};
+    } else m=await quoteMeta(file);
+    m.sqft=+m.items.reduce(function(a,p){return a+(p.sqft||0);},0).toFixed(2);
+    m.positions=m.items.length;
+    m.billTo = m.party==='dealer' ? 'lingel' : m.party==='person' ? 'fensterbau' : '';
+    return m;
+  };
+  /* one line for a toast / status: "Production sheet · #79202/9 · Mr. X (customer → Fensterbau) · Digvijay · Delhi · 15 pos · 899.01 sq.ft" */
+  LD.summary = function(m){
+    return [m.kind==='production'?'Production sheet':'Quotation', m.offer?'#'+m.offer:'',
+      m.customer ? m.customer+(m.party==='dealer'?' (dealer → Lingel)':m.party==='person'?' (customer → Fensterbau)':'') : '',
+      m.sales, m.city, m.positions+' pos', m.sqft.toFixed(2)+' sq.ft'].filter(Boolean).join(' · ');
+  };
+
+  /* one-line description used by apps that show a "spec" */
+  LD.describe = function(p){
+    var parts=[];
+    if (p.system) parts.push(p.system);
+    parts.push(p.fixed ? 'Fixed' : (p.nS ? p.nS+' sash'+(p.nS>1?'es':'') : ''));
+    if (p.nM) parts.push(p.nM+' mesh');
+    return parts.filter(Boolean).join(' · ');
+  };
+})();
+
+</script>
+
+<script>
+/* ===== SHARE EVERY QUOTATION WITH THE LIBRARY ===============================
+   Any quotation / production sheet read in this app is saved ONCE to the
+   order-documents library (OrderDocs), so Team Availability, SiteLog, Handover
+   etc. find it by Offer No. Already in the library → nothing is sent again.
+   No internet → kept on the phone and sent when the connection comes back.   */
+(function(){
+  var KEY='lingel_lib_pending_v1', pending=[];          // [{file, app, fb}] (PDF bytes stay in memory + Cache)
+  function note(msg){ try{ if(typeof toast==='function') toast(msg); }catch(e){} }
+  async function one(job){
+    var m=null; try{ m=await LD.readMeta(job.file); }catch(e){}
+    var fb=job.fb||{}, offer=String((m&&m.offer)||fb.offer||'').trim();
+    if(!offer) return 'nooffer';
+    var meta={offer:offer, kind:(m&&m.kind)||'quotation', app:job.app,
+      customer:(m&&m.customer)||fb.customer||'', salesperson:(m&&m.sales)||fb.sales||'', site:(m&&(m.city||m.site))||fb.site||''};
+    if(m && m.items && m.items.length){ meta.positions=String(m.positions); meta.sqft=(+m.sqft||0).toFixed(2); meta.items=m.items; }
+    else if(fb.positions) meta.positions=String(fb.positions);
+    var r=await LD.save(job.file, meta);
+    return r&&r.skipped ? 'had' : 'saved';
+  }
+  async function run(job, quiet){
+    try{
+      var res=await one(job);
+      if(!quiet){ if(res==='saved') note('📚 Quotation saved to the library — every app can load it'); }
+      return true;
+    }catch(e){
+      console.warn('Library save failed:', e.message);
+      if(pending.indexOf(job)<0) pending.push(job);
+      try{ localStorage.setItem(KEY, String(pending.length)); }catch(_){}
+      if(!quiet) note('📚 Library: will retry when back online');
+      return false;
+    }
+  }
+  /* call after the app has read the PDF: fb = what the app itself read {offer, customer, sales, site, positions} */
+  window.shareQuoteToLibrary=function(file, app, fb){
+    if(!file || !window.LD) return;
+    run({file:file, app:app, fb:fb||{}}, false);
+  };
+  async function flush(){
+    var list=pending.slice(); pending=[];
+    for(var i=0;i<list.length;i++) await run(list[i], true);
+    try{ localStorage.setItem(KEY, String(pending.length)); }catch(_){}
+    if(list.length && !pending.length) note('📚 '+list.length+' quotation'+(list.length>1?'s':'')+' sent to the library');
+  }
+  window.addEventListener('online', flush);
+  setInterval(function(){ if(pending.length && navigator.onLine) flush(); }, 60000);
+})();
 </script>
 </body>
 </html>
